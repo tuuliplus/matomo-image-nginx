@@ -11,6 +11,7 @@ case "$schedule" in
     *)
         if ! printf '%s\n' "$schedule" | awk '
             # Check comma-separated values, ranges and steps against the cron field limits.
+            # BusyBox cron accepts weekdays 0-6 only; it rejects 7 as Sunday.
             function valid_field(value, low, high, terms, term_count, i, parts, part_count, base, bounds, bound_count, first, last) {
                 if (value ~ /(^,|,$|,,)/) return 0
                 term_count = split(value, terms, ",")
@@ -38,7 +39,7 @@ case "$schedule" in
             {
                 if (!valid_field($1, 0, 59) || !valid_field($2, 0, 23) ||
                     !valid_field($3, 1, 31) || !valid_field($4, 1, 12) ||
-                    !valid_field($5, 0, 7)) exit 1
+                    !valid_field($5, 0, 6)) exit 1
             }
             END {
                 if (NR != 1) exit 1
@@ -50,11 +51,10 @@ case "$schedule" in
         ;;
 esac
 
-# Install the validated schedule in the system crontab using its required user field.
+# Replace root's crontab, which otherwise runs Alpine's unused periodic maintenance folders.
 sed "s|@MATOMO_ARCHIVE_SCHEDULE@|$schedule|" \
     /usr/local/share/matomo/matomo-archive.cron \
-    > /etc/cron.d/matomo-archive
-chmod 0644 /etc/cron.d/matomo-archive
+    > /etc/crontabs/root
 
-# Keep cron in the foreground so the container runtime can supervise it.
-exec cron -f
+# Keep BusyBox cron in the foreground so the container runtime can supervise it.
+exec crond -f

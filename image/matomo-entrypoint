@@ -78,6 +78,6 @@ for plugin in /opt/matomo/plugins/*; do
     fi
 done
 
-# Keep the official PHP startup behavior for both Apache and maintenance commands.
+# Keep the official PHP startup behavior for both the web server and maintenance commands.
 # Replace this script so container stop signals reach the command directly.
 exec docker-php-entrypoint "$@"

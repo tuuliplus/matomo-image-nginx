@@ -154,7 +154,7 @@ After pushing this project:
    See GitHub's [token permissions guide](https://docs.github.com/en/actions/tutorials/authenticate-with-github_token).
 4. Run the workflow on `main` (or let the push trigger it).
 5. Verify an anonymous pull of a published combined tag, for example
-   `ghcr.io/tuuliplus/matomo-image-apache:matomo-6.0.0-image-0.1.1` if that
+   `ghcr.io/tuuliplus/matomo-image-nginx:matomo-6.0.0-image-0.1.0` if that
    combination was selected.
 
 GitHub schedules can be delayed and are disabled after prolonged inactivity in

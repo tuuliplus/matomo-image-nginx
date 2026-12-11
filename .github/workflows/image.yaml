@@ -189,14 +189,14 @@ jobs:
           REVISION: ${{ github.sha }}
         # Build once with refreshed base-image layers and retain the result for tests and push.
         run: |
-          # Refresh the pinned PHP tag and install current Debian packages for this new release.
+          # Refresh the pinned PHP tag and install current Alpine packages for this new release.
           # --build-arg selects the resolved Matomo release instead of the local-build baseline.
           # --label records the packaging commit for image-to-source traceability.
           # -t supplies the local name consumed by the test and push steps; "." is the build context.
           docker build --pull \
             --build-arg "MATOMO_VERSION=$MATOMO_VERSION" \
             --label "org.opencontainers.image.revision=$REVISION" \
-            -t matomo-image-apache:test .
+            -t matomo-image-nginx:test .
       # Test-only changes exercise the published images instead of creating replacements.
       - name: Pull published image
         if: needs.changes.outputs.build != 'true'
@@ -212,15 +212,15 @@ jobs:
           fi
           tag="matomo-${VERSION%%.*}-image-$line"
           docker pull "$IMAGE:$tag"
-          docker tag "$IMAGE:$tag" matomo-image-apache:test
+          docker tag "$IMAGE:$tag" matomo-image-nginx:test
       # This gate covers installation, plugins, access restrictions, configuration and state upgrades.
       - name: Test the image
         # The test accepts an existing local tag and removes only its own test resources.
-        run: sh tests/image.sh matomo-image-apache:test
+        run: sh tests/image.sh matomo-image-nginx:test
       # Transfer the accepted image to the publication job without a registry tag.
       - name: Save tested architecture image
         if: needs.changes.outputs.build == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-        run: docker save -o "$RUNNER_TEMP/image.tar" matomo-image-apache:test
+        run: docker save -o "$RUNNER_TEMP/image.tar" matomo-image-nginx:test
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: needs.changes.outputs.build == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         with:

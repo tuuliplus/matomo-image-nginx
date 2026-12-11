@@ -1,7 +1,7 @@
 # Copy this example to compose.yaml and adjust it for your installation.
 # Keep Matomo and its database together for a simple starting setup.
 # Keep both Matomo services on the same release by changing this image tag once.
-x-matomo-image: &matomo-image ghcr.io/tuuliplus/matomo-image-apache:matomo-6.0.0-image-0.1.1
+x-matomo-image: &matomo-image ghcr.io/tuuliplus/matomo-image-nginx:matomo-6.0.0-image-0.1.0
 
 services:
   # Use this name so the commands in the README work without changes.
@@ -32,8 +32,8 @@ services:
       - ./config:/etc/matomo:ro,z
       # Load your own plugins without replacing those included in the image.
       - ./plugins:/opt/matomo/plugins:ro,z
-      # Optional: mount a directory of additional Apache .conf files.
-      # - ./apache-conf:/etc/apache2/custom-conf:ro,Z
+      # Optional: mount a directory of additional nginx .conf files for Matomo's site.
+      # - ./nginx-conf:/etc/nginx/custom-conf:ro,Z
       # Optional: mount a directory of additional PHP .ini files.
       # - ./php-conf:/usr/local/etc/php/custom-conf:ro,Z
     # Restart after a crash or reboot, unless you stopped the service yourself.

@@ -7,6 +7,6 @@ return [
     'path.geoip2' => '/var/lib/matomo/geoip/',
     // Matomo prefixes this relative path with its document root; the symlink leads to state.
     'TagManagerContainerStorageDir' => '/tagmanager',
-    // Preserve standard /js/container_* embed URLs using the matching Apache AliasMatch rule.
+    // Preserve standard /js/container_* embed URLs using the matching nginx alias rule.
     'TagManagerContainerWebDir' => '/js',
 ];

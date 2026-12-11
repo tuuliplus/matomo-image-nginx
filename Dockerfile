@@ -2,8 +2,8 @@
 ARG MATOMO_VERSION=6.0.0
 
 # Share one pinned base image between both stages so updates only need one edit.
-# Trixie is Debian 13.
-ARG PHP_IMAGE=php:8.4.28-apache-trixie
+# The suffix pins Alpine Linux 3.25, which supplies nginx and the other system packages.
+ARG PHP_IMAGE=php:8.4.28-fpm-alpine3.25
 
 # Check the download in a separate build stage so verification tools stay out of the final image.
 FROM ${PHP_IMAGE} AS matomo-source
@@ -14,10 +14,8 @@ ARG MATOMO_VERSION
 RUN set -eux; \
     # Reject unexpected version formats so download addresses use only stable release numbers.
     echo "$MATOMO_VERSION" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$'; \
-    # Refresh the package list so the verification tools can be installed reliably.
-    apt-get update; \
     # Install only the tools needed to download Matomo's signing key and check its signature.
-    apt-get install -y --no-install-recommends gnupg dirmngr; \
+    apk add --no-cache gnupg; \
     # Download the chosen release; retry temporary failures and stop if the download fails.
     curl -fsSL --retry 3 "https://builds.matomo.org/matomo-${MATOMO_VERSION}.tar.gz" -o /tmp/matomo.tar.gz; \
     # Download the matching signature so the release can be checked before using it.
@@ -32,22 +30,22 @@ RUN set -eux; \
     gpg --batch --verify /tmp/matomo.tar.gz.asc /tmp/matomo.tar.gz; \
     # Keep the verified release separate so only Matomo's files enter the final image.
     mkdir /release; \
-    # Remove the extra matomo folder so the files will sit directly in Apache's website folder.
+    # Remove the extra matomo folder so the files will sit directly in the website folder.
     tar -xzf /tmp/matomo.tar.gz --strip-components=1 -C /release; \
     # Stop background key-download helpers when they are no longer needed.
     gpgconf --kill all
 
-# Use the official PHP/Apache image instead of maintaining our own web-server installation.
+# Use the official PHP-FPM image instead of maintaining our own PHP installation.
 FROM ${PHP_IMAGE}
 # Record the same Matomo version that was selected for the download.
 ARG MATOMO_VERSION
 
 # Give the image a readable name when it is listed in a registry.
-LABEL org.opencontainers.image.title="Matomo Apache" \
+LABEL org.opencontainers.image.title="Matomo nginx" \
       # Explain how this image is used without implying it is the official Matomo image.
       org.opencontainers.image.description="Image-managed Matomo with directory-mounted configuration and plugins" \
       # Help users find the source and connect the GitHub package to this repository.
-      org.opencontainers.image.source="https://github.com/tuuliplus/matomo-image-apache" \
+      org.opencontainers.image.source="https://github.com/tuuliplus/matomo-image-nginx" \
       # Show the included Matomo version even if the registry tag later points to a different build.
       org.opencontainers.image.version="${MATOMO_VERSION}"
 
@@ -58,48 +56,37 @@ ENV MATOMO_VERSION="${MATOMO_VERSION}" \
 
 # Stop on errors so missing dependencies cannot produce a seemingly successful build.
 RUN set -eux; \
-    # Remember the base image's packages so cleanup does not remove PHP or Apache dependencies.
-    savedAptMark="$(apt-mark showmanual)"; \
-    # Refresh the package list so the required tools and libraries can be installed reliably.
-    apt-get update; \
-    # Install only what the database tools and additional PHP features need.
-    apt-get install -y --no-install-recommends \
-        # Provide MySQL-compatible clients from MariaDB for ExtraTools database commands.
-        default-mysql-client \
-        # Run scheduled Matomo archiving in the separate Compose service.
-        cron \
-        # Supply the files needed to build PHP's image, ZIP and international-text support.
-        libfreetype-dev libjpeg62-turbo-dev libpng-dev libzip-dev libonig-dev; \
+    # The PHP-FPM image has no web server, so add Alpine's nginx package to serve requests.
+    # Provide MySQL-compatible clients from MariaDB for ExtraTools database commands.
+    apk add --no-cache nginx mariadb-client; \
+    # Group compilers and headers so they can be removed together once PHP features are built.
+    apk add --no-cache --virtual .build-deps $PHPIZE_DEPS \
+        # Supply the files needed to build PHP's image and ZIP support.
+        freetype-dev libjpeg-turbo-dev libpng-dev libzip-dev; \
     # Let Matomo generate images and reports that use fonts and JPEG images.
     docker-php-ext-configure gd --with-freetype --with-jpeg; \
     # Add PHP features needed by Matomo and plugins; use available CPUs to shorten the build.
-    docker-php-ext-install -j "$(nproc)" bcmath gd mbstring mysqli pdo_mysql zip; \
-    # Allow temporary build packages to be removed once the PHP features have been compiled.
-    apt-mark auto '.*' > /dev/null; \
-    # Keep the base image's packages and database tools when removing build-only packages.
-    apt-mark manual $savedAptMark default-mysql-client cron; \
-    # Find the system libraries PHP still needs before removing the build tools.
-    ldd "$(php -r 'echo ini_get("extension_dir");')"/*.so \
-        # Skip libraries supplied by PHP itself and use paths Debian can match to its packages.
-        | awk '/=>/ { so = $(NF-1); if (index(so, "/usr/local/") == 1) next; gsub("^/(usr/)?", "", so); print so }' \
-        # Avoid repeated package lookups for libraries shared by several PHP extensions.
-        | sort -u \
-        # Identify which installed packages must stay to provide these libraries.
-        | xargs -r dpkg-query --search \
-        # Keep complete package names so cleanup protects the correct libraries.
-        | awk 'sub(":$", "", $1) { print $1 }' \
-        # Avoid processing the same package repeatedly when it supplies several libraries.
-        | sort -u \
-        # Protect these libraries from cleanup so the PHP features will still work.
-        | xargs -r apt-mark manual; \
-    # Remove build-only packages to keep the finished image small.
-    apt-get purge -y --auto-remove -o APT::AutoRemove::RecommendsImportant=false; \
-    # Discard package lists and download leftovers that are only useful during the build.
-    apt-get dist-clean; \
+    # The base image already includes mbstring, so it is not rebuilt here.
+    docker-php-ext-install -j "$(nproc)" bcmath gd mysqli pdo_mysql zip; \
+    # Find the system libraries the new PHP features load, so they stay after build cleanup.
+    runDeps="$( \
+        scanelf --needed --nobanner --format '%n#p' --recursive /usr/local/lib/php/extensions \
+            | tr ',' '\n' \
+            | sort -u \
+            # Skip libraries supplied by PHP itself; Alpine can resolve the rest to packages.
+            | awk 'system("[ -e /usr/local/lib/" $1 " ]") == 0 { next } { print "so:" $1 }' \
+    )"; \
+    # Install those libraries as runtime packages before removing the build-only packages.
+    apk add --no-cache --virtual .matomo-phpexts-rundeps $runDeps; \
+    # Remove compilers and headers to keep the finished image small.
+    apk del --no-network .build-deps; \
     # Use PHP's production defaults so we only need to maintain our own small changes.
     cp "$PHP_INI_DIR/php.ini-production" "$PHP_INI_DIR/php.ini"; \
-    # Enable the header controls needed to stop browsers caching Tag Manager previews.
-    a2enmod headers; \
+    # Send nginx logs to the container log, as the official nginx image does, instead of files that grow unseen.
+    ln -sf /dev/stdout /var/log/nginx/access.log; \
+    ln -sf /dev/stderr /var/log/nginx/error.log; \
+    # Remove the package's placeholder site so only Matomo's site answers on port 80.
+    rm /etc/nginx/http.d/default.conf; \
     # Fail the build if a required PHP feature is missing after compilation and cleanup.
     php -r 'foreach (["bcmath", "gd", "mbstring", "mysqli", "pdo_mysql", "zip", "json", "posix"] as $extension) { if (!extension_loaded($extension)) { throw new RuntimeException("Missing extension: " . $extension); } }'
 
@@ -109,7 +96,7 @@ COPY --from=matomo-source /release/ /var/www/html/
 COPY image/bootstrap.php /var/www/html/bootstrap.php
 # Keep our storage settings read-only and separate from the user's saved configuration.
 COPY image/config.php /usr/local/share/matomo/config.php
-# Run Matomo's archive command from cron as the unprivileged web-server user.
+# Run Matomo's archive command from cron; the console itself switches to the web-server user.
 COPY --chmod=755 image/matomo-archive /usr/local/bin/matomo-archive
 # Prepare the configurable cron service without changing the web-server entrypoint.
 COPY --chmod=755 image/matomo-cron /usr/local/bin/matomo-cron
@@ -124,39 +111,13 @@ COPY image/common.config.ini.php /etc/matomo/common.config.ini.php
 # Apply Matomo-specific PHP settings without replacing PHP's production defaults.
 COPY image/matomo.ini /usr/local/etc/php/conf.d/matomo.ini
 # Apply the access rules before anyone can reach the web installer.
-# Load after Debian's defaults so our settings for hiding server versions take effect.
-COPY image/zz-matomo.conf /etc/apache2/conf-enabled/zz-matomo.conf
+COPY image/matomo.nginx.conf /etc/nginx/http.d/matomo.conf
+# Keep PHP-FPM private to this container and pass the container environment to Matomo.
+COPY image/php-fpm-matomo.conf /usr/local/etc/php-fpm.d/zz-matomo.conf
+# Run nginx and PHP-FPM together as the container's main command.
+COPY --chmod=755 image/matomo-web /usr/local/bin/matomo-web
 # Make the startup script executable even if the source checkout did not preserve permissions.
 COPY --chmod=755 image/matomo-entrypoint /usr/local/bin/matomo-entrypoint
-
-# Create Matomo's own access rules during the build so private folders are protected before setup.
-RUN php <<'PHP'
-<?php
-// Generate rules for the application folders, not the saved-data folder used after startup.
-define('PIWIK_DOCUMENT_ROOT', '/var/www/html');
-define('PIWIK_INCLUDE_PATH', PIWIK_DOCUMENT_ROOT);
-define('PIWIK_USER_PATH', PIWIK_DOCUMENT_ROOT);
-// Give Matomo a temporary configuration so its rule generator can run without a database setup.
-$localConfig = PIWIK_DOCUMENT_ROOT . '/config/config.ini.php';
-if (file_put_contents($localConfig, "; <?php exit; ?>\n") === false) {
-    throw new RuntimeException('Cannot create build-only Matomo configuration');
-}
-require PIWIK_DOCUMENT_ROOT . '/core/bootstrap.php';
-(new Piwik\Application\Environment('cli'))->init();
-// Use Matomo's rules instead of maintaining a second set as Matomo changes.
-Piwik\Plugins\Installation\ServerFilesGenerator::createHtAccessFiles();
-// Check the files because Matomo's generator does not report failed writes.
-foreach (['config', 'core', 'lang', 'tmp', 'libs', 'vendor', 'plugins', 'misc', 'node_modules', 'js'] as $directory) {
-    $path = PIWIK_DOCUMENT_ROOT . '/' . $directory . '/.htaccess';
-    if (!is_file($path) || filesize($path) === 0) {
-        throw new RuntimeException('Missing generated Matomo access rules: ' . $path);
-    }
-}
-// Remove the temporary configuration so new containers still show the installer.
-if (!unlink($localConfig)) {
-    throw new RuntimeException('Cannot remove build-only Matomo configuration');
-}
-PHP
 
 # Stop the build if file permissions or storage locations cannot be set up safely.
 RUN set -eux; \
@@ -170,8 +131,8 @@ RUN set -eux; \
     chown www-data:www-data /var/www/html/matomo.js /var/www/html/piwik.js; \
     # Keep saved data and custom plugins in separate locations so neither hides application code.
     mkdir -p /var/lib/matomo /opt/matomo/plugins; \
-    # Provide an empty directory for optional host-mounted Apache configuration.
-    mkdir -p /etc/apache2/custom-conf; \
+    # Provide an empty directory for optional host-mounted nginx configuration.
+    mkdir -p /etc/nginx/custom-conf; \
     # Provide an empty directory for optional host-mounted PHP configuration.
     mkdir -p /usr/local/etc/php/custom-conf; \
     # Make the upstream console available by name without changing its application path.
@@ -184,10 +145,13 @@ RUN set -eux; \
     rmdir /var/www/html/misc/user; \
     # Keep uploaded logos across upgrades without changing their normal addresses.
     ln -s /var/lib/matomo/misc/user /var/www/html/misc/user; \
-    # Catch invalid Apache settings during the build rather than when the image is deployed.
-    apache2ctl -t
+    # Serve static files of custom plugins at the URL prefix Matomo uses for them.
+    ln -s /opt/matomo/plugins /var/www/html/custom-plugins; \
+    # Catch invalid nginx and PHP-FPM settings during the build rather than when the image is deployed.
+    nginx -t; \
+    php-fpm -t
 
-# Give Apache 30 seconds to start and limit each check to 5 seconds so a stuck request ends quickly.
+# Give the web server 30 seconds to start and limit each check to 5 seconds so a stuck request ends quickly.
 # Check the web server without needing a finished installation, so new containers can be healthy.
 HEALTHCHECK --timeout=5s --start-period=30s \
     # Request a bundled tracker file to detect web-server errors without depending on the database.
@@ -195,5 +159,5 @@ HEALTHCHECK --timeout=5s --start-period=30s \
 
 # Prepare saved-data folders and check mounted settings before starting the web server.
 ENTRYPOINT ["matomo-entrypoint"]
-# Keep Apache as the main process so stopping the container also stops the web server.
-CMD ["apache2-foreground"]
+# Run nginx and PHP-FPM so stopping the container stops both, and either one failing stops the container.
+CMD ["matomo-web"]

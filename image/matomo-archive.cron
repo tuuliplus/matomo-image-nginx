@@ -1,3 +1,3 @@
 # The cron service replaces this marker with MATOMO_ARCHIVE_SCHEDULE at startup.
-# Open the container log as root before dropping privileges for Matomo.
-@MATOMO_ARCHIVE_SCHEDULE@ root /usr/sbin/runuser -u www-data -- /usr/local/bin/matomo-archive >> /proc/1/fd/1 2>&1
+# Write to the container log; the Matomo console switches from root to www-data itself.
+@MATOMO_ARCHIVE_SCHEDULE@ /usr/local/bin/matomo-archive >> /proc/1/fd/1 2>&1

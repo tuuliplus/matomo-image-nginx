@@ -1,8 +1,8 @@
 # Keep example deployment secrets and files separate from source and image build inputs.
 example/.env
 example/compose.yaml
-example/apache-conf/*
-!example/apache-conf/.gitkeep
+example/nginx-conf/*
+!example/nginx-conf/.gitkeep
 example/php-conf/*
 !example/php-conf/.gitkeep
 example/plugins/*
