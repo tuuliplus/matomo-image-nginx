@@ -7,7 +7,7 @@ services:
   # Answer web requests: serve Matomo's static files and pass PHP requests to the matomo service.
   web:
     # Use the official nginx image; pin the version so upgrades happen when you choose.
-    image: nginx:1.30.9-alpine-slim
+    image: nginx:1.31.0-alpine-slim
     # Make Matomo available in a browser or through a reverse proxy.
     ports:
       # This also makes the installer publicly available.
