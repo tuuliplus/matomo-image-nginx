@@ -1,0 +1,124 @@
+# Matomo's nginx example for containers, copied from
+# https://github.com/matomo-org/docker/blob/1a084b7d4a54e3106e2463c5df3e565b58e14e75/.examples/nginx/matomo.conf
+# and edited for this image. Lines marked "Changed for this image" or "Added for this image"
+# differ from that file; compare with it when Matomo changes its example.
+#
+# The nginx container reads this file as a template: at startup the official nginx image
+# fills in the container's DNS server below and writes the result over its placeholder
+# site, /etc/nginx/conf.d/default.conf.
+
+# Changed for this image: use the container's own DNS server, which the nginx image reads
+# from /etc/resolv.conf, instead of Docker's fixed 127.0.0.11, which Podman does not use.
+resolver ${NGINX_LOCAL_RESOLVERS} valid=2s;
+upstream php-handler {
+	zone backends 64k;
+	# Changed for this image: the Compose example names the PHP-FPM service "matomo".
+	server matomo:9000 resolve;
+}
+
+server {
+	listen [::]:80; # remove this if you don't want Matomo to be reachable from IPv6
+	listen 80;
+
+	add_header Referrer-Policy origin always; # make sure outgoing links don't show the URL to the Matomo instance
+	add_header X-Content-Type-Options "nosniff" always;
+	add_header X-XSS-Protection "1; mode=block" always;
+
+	root /var/www/html;
+
+	index index.php;
+
+	# Added for this image: these locations come before Matomo's own, because nginx uses the
+	# first matching regular-expression location; they win over its general rules.
+
+	# Added for this image, hardening: name the server as "nginx" without its version in
+	# headers and error pages.
+	server_tokens off;
+
+	# Added for this image, hardening: refuse hidden files and folders, such as .git or
+	# editor backups in custom plugins. Matomo's rule below only blocks Apache's .ht files.
+	location ~ /\. {
+		return 403;
+	}
+
+	# Added for this image: Tag Manager writes containers to saved data
+	# (/var/lib/matomo/tagmanager), because the image's code is read-only. Serve them at their
+	# usual /js/ addresses, which sites' embed codes already use. Preview containers change
+	# often, so browsers must not keep them.
+	location ~ ^/js/(container_[A-Za-z0-9_-]+_preview\.js)$ {
+		alias /var/lib/matomo/tagmanager/$1;
+		add_header Cache-Control "private, no-cache, no-store";
+	}
+
+	# Added for this image: published containers may be cached briefly; must-revalidate makes
+	# browsers check for a newly published version once the minute has passed.
+	location ~ ^/js/(container_[A-Za-z0-9_-]+\.(?:js|json))$ {
+		alias /var/lib/matomo/tagmanager/$1;
+		add_header Cache-Control "max-age=60, must-revalidate";
+	}
+
+	## only allow accessing the following php files
+	location ~ ^/(index|matomo|piwik|js/index|plugins/HeatmapSessionRecording/configs)\.php$ {
+		include fastcgi_params; # if your Nginx setup doesn't come with a default fastcgi-php config, you can fetch it from https://github.com/nginx/nginx/blob/master/conf/fastcgi.conf
+		try_files $fastcgi_script_name =404; # protects against CVE-2019-11043. If this line is already included in your snippets/fastcgi-php.conf you can comment it here.
+		fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+		fastcgi_param PATH_INFO $fastcgi_path_info;
+		fastcgi_param HTTP_PROXY ""; # prohibit httpoxy: https://httpoxy.org/
+		fastcgi_pass php-handler;
+	}
+
+	## deny access to all other .php files
+	location ~* ^.+\.php$ {
+		deny all;
+		return 403;
+	}
+
+	## serve all other files normally
+	location / {
+		try_files $uri $uri/ =404;
+	}
+
+	## disable all access to the following directories
+	location ~ ^/(config|tmp|core|lang) {
+		deny all;
+		return 403; # replace with 404 to not show these directories exist
+	}
+
+	location ~ /\.ht {
+		deny all;
+		return 403;
+	}
+
+	# Changed for this image: Matomo's rule for Tag Manager preview containers in js/ is
+	# removed; the Tag Manager rules above serve them from saved data.
+
+	location ~ \.(gif|ico|jpg|png|svg|js|css|htm|html|mp3|mp4|wav|ogg|avi|ttf|eot|woff|woff2)$ {
+		allow all;
+		## Cache images,CSS,JS and webfonts for an hour
+		## Increasing the duration may improve the load-time, but may cause old files to show after an Matomo upgrade
+		expires 1h;
+		add_header Pragma public;
+		add_header Cache-Control "public";
+	}
+
+	location ~ ^/(libs|vendor|plugins|misc|node_modules) {
+		deny all;
+		return 403;
+	}
+
+	## properly display textfiles in root directory
+	location ~/(.*\.md|LEGALNOTICE|LICENSE) {
+		default_type text/plain;
+	}
+
+	# Added for this image: treat custom plugins like the bundled ones. The static-file rule
+	# above still serves their images, scripts and styles; refuse everything else, such as
+	# plugin.json, templates and source files.
+	location ~ ^/custom-plugins/ {
+		return 403;
+	}
+
+	# Added for this image: load optional operator settings mounted at /etc/nginx/custom-conf.
+	include /etc/nginx/custom-conf/*.conf;
+}
+# vim: filetype=nginx

@@ -41,7 +41,7 @@ Piwik\Access::doAsSuperUser(function () use ($manager): void {
     $users->setSuperUserAccess('image-test-admin', true);
     Piwik\Plugins\SitesManager\API::getInstance()->addSite('Image test', 'https://example.invalid/');
 });
-Piwik\SettingsPiwik::overwritePiwikUrl('http://127.0.0.1/');
+Piwik\SettingsPiwik::overwritePiwikUrl('http://web/');
 unset($config->General['installation_in_progress']);
 $config->forceSave();
 echo "Created a real Matomo database and installation.\n";

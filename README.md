@@ -1,11 +1,10 @@
 # Matomo Image nginx
 
-An image-managed Matomo installation for Docker and Podman, based directly on
-the official `php:8.4.28-fpm-alpine3.25` image, with nginx from Alpine's package
-repository serving the site. Here, `alpine3.25` means Alpine Linux 3.25, the
-underlying operating system. PHP's patch version is pinned so upgrades are
-deliberate. Images are built for the latest stable **Matomo 5** release
-(baseline **5.14.3**) and the latest stable Matomo release (baseline **6.0.0**).
+An image-managed Matomo installation for Docker and Podman, based directly on the official
+`php:8.4.28-fpm-alpine3.25` image and served by the official `nginx` image.
+PHP's patch version is pinned so upgrades are deliberate. Images are built for
+the latest stable **Matomo 5** release (baseline **5.14.3**) and the latest
+stable Matomo release (baseline **6.0.0**).
 
 ```text
 ghcr.io/tuuliplus/matomo-image-nginx:matomo-6-image-0.1
@@ -17,11 +16,20 @@ is in initial development; compatibility within its `0.1` line is best effort,
 not guaranteed. Images are published after CI passes, not simply because an
 upstream tag exists, so a new Matomo release may not be available immediately.
 
-This project is a fork of
-[matomo-image-apache](https://github.com/tuuliplus/matomo-image-apache) that
-keeps its layout, storage and upgrade procedure but replaces Apache and
-`mod_php` with nginx and PHP-FPM. Both run in the one `matomo` container, so the
-Compose services and maintenance commands match the Apache image's.
+Matomo runs in two containers:
+
+- `matomo` runs this image: PHP-FPM with Matomo's code, as the unprivileged
+  `www-data` user. Console commands use the same service.
+- `web` runs the official `nginx` image. It reads Matomo's files and its site
+  configuration directly from this image through Compose image mounts, so the
+  code is not copied into a volume and always matches the `matomo` service.
+
+The site configuration,
+[`image/nginx/default.conf.template`](image/nginx/default.conf.template), is a
+copy of
+[Matomo's own nginx example for containers](https://github.com/matomo-org/docker/blob/master/.examples/nginx/matomo.conf),
+edited for this image; see
+[Default Access Policy and Design Choices](#default-access-policy-and-design-choices).
 
 ## Contents
 
@@ -44,14 +52,15 @@ Compose services and maintenance commands match the Apache image's.
 
 ## Requirements
 
-To run the image, install Docker Engine or Podman. The image uses ordinary
-OCI/container features and all examples use Docker commands, but nearly every
-`docker` command has a `podman` equivalent, so substituting `podman` works for
-most commands once the runtime is set up. Compose is required if you want to
-use the example stack:
+To run the example, install one of these:
 
-- Docker: Docker Compose v2, invoked as `docker compose`.
-- Podman: a compatible Compose provider for `podman compose`.
+- Docker Engine with Docker Compose v2, invoked as `docker compose`.
+- Podman with [podman-compose](https://github.com/containers/podman-compose);
+  see [Podman](#podman).
+
+The `web` service mounts files from the Matomo image with Compose `type: image`
+volumes, which need recent releases. This project is tested with Docker Engine
+29.10 with Compose 5.8, and with rootless Podman 6.2 with podman-compose 1.6.
 
 ## Quick Start
 
@@ -97,11 +106,14 @@ server, and complete Matomo's installer. The example uses Matomo's native
 | Password | The value of `MATOMO_DB_PASSWORD` |
 | Database engine | `MariaDB` |
 
-The database may take a few seconds to initialize. The Compose example publishes
-HTTP on port 80 on all network interfaces, **including the installer**. Anyone
-who can reach that port can access the unfinished installer. Using the same port
-inside and outside the container lets Matomo reach itself at `localhost` for its
-System Check. The database port is not published. This is a starting point, not a
+The database may take a few seconds to initialize. The Compose example's `web`
+service publishes HTTP on port 80 on all network interfaces, **including the
+installer**. Anyone who can reach that port can access the unfinished installer.
+Matomo's System Check requests some of Matomo's own addresses to confirm that
+private folders are blocked. It sends them from the `matomo` container, which
+reaches nginx through your public address but not through `localhost`; when
+testing at <http://localhost>, those checks report that they could not connect.
+The database port is not published. This is a starting point, not a
 complete production deployment. Put a TLS reverse proxy in front, configure
 trusted hosts and proxy headers for your deployment, and back up both persistent
 volumes.
@@ -110,8 +122,9 @@ After completing the installer, check **Matomo → Diagnostic → System Check**
 for the archiver status. With the example schedule, the next run starts within
 five minutes; earlier runs may have failed before installation was complete.
 
-MariaDB uses the exact version tag `11.4.14` rather than a moving series tag.
-Update that version deliberately when applying database updates.
+MariaDB and nginx use exact version tags (`11.4.14` and `1.30.9-alpine-slim`)
+rather than moving series tags. Update those versions deliberately; Dependabot
+proposes nginx updates for the example. Recreate `web` after changing its tag.
 
 ## Image Tags
 
@@ -140,8 +153,8 @@ appear newest in GHCR; select a tag explicitly rather than relying on that displ
 > **Pre-1.0 compatibility:** Compatibility within an image minor line such as
 > `0.1.x` is best effort, not a guarantee.
 
-A new release pulls the pinned PHP tag and installs current Alpine packages,
-including nginx, needed for the build. Consequently, two Matomo releases with
+A new release pulls the pinned PHP tag and installs current Alpine packages
+needed for the build. Consequently, two Matomo releases with
 the same image version can contain different Alpine package updates. Tests
 reduce but cannot eliminate the risk of incompatibility. Alpine fixes are not
 rolled out until a new Matomo or image release triggers a build.
@@ -183,16 +196,16 @@ The steps below cover this image's example Compose services and persistent state
 
 ```sh
 docker compose config -q
-docker compose pull matomo archiver
+docker compose pull web matomo archiver
 ```
 
-3. Stop Matomo and the archiver, including any other Matomo replicas and
-   archivers. Optionally block public traffic at your proxy or firewall if
+3. Stop the web server, Matomo and the archiver, including any other Matomo
+   replicas and archivers. Optionally block public traffic at your proxy or firewall if
    you want to finish tracker regeneration and verification before accepting
    requests after Matomo restarts. For the example Compose stack:
 
 ```sh
-docker compose stop matomo archiver
+docker compose stop web matomo archiver
 ```
 
 4. Back up the database and this image's `/var/lib/matomo` state volume while
@@ -208,14 +221,14 @@ docker compose stop matomo archiver
 docker compose run --rm --no-deps matomo console core:update --yes
 ```
 
-6. Start Matomo with the new image, regenerate the tracker, and check the
-   service:
+6. Start Matomo and the web server with the new image, regenerate the tracker,
+   and check the services:
 
 ```sh
-docker compose up -d --force-recreate matomo
+docker compose up -d --force-recreate matomo web
 docker compose exec matomo console custom-matomo-js:update
-docker compose ps matomo
-docker compose logs --tail=100 matomo
+docker compose ps matomo web
+docker compose logs --tail=100 matomo web
 ```
 
 After verifying Matomo, restart the archiver:
@@ -225,15 +238,18 @@ docker compose up -d --force-recreate archiver
 ```
 
 If you blocked public traffic, restore it after verification. Otherwise, the
-example's published port 80 accepts requests as soon as Matomo starts. No
+example's published port 80 accepts requests as soon as `web` starts. No
 separate traffic block is needed while Matomo is stopped. If the migration
 fails, leave Matomo and archiving stopped and follow Matomo's recovery guidance.
 
-The two generated tracker files, `matomo.js` and `piwik.js`, are writable by
-Matomo so plugin tracker extensions work. They start from the new release's
-baseline when the container is recreated; run the regeneration command even
-when recreating the same image. GeoIP downloads, custom logos and generated Tag
-Manager files survive recreation. Tag Manager retains its standard `/js/`
+The two tracker files, `matomo.js` and `piwik.js`, are kept in saved data
+(`/var/lib/matomo/tracker`) so Matomo can add plugin tracker code to them and
+nginx can serve the result. New saved data starts with the release's copies.
+After an upgrade, the saved copies still contain the previous release's tracker
+until Matomo rewrites them: after a database update, when plugins change, and
+in its hourly scheduled task, which the archiver runs. The regeneration command
+above updates them immediately. GeoIP downloads, custom logos and generated Tag
+Manager files also survive recreation. Tag Manager retains its standard `/js/`
 public URLs; a dedicated storage directory and nginx alias separate generated
 containers from the upstream JavaScript shipped in each release.
 
@@ -252,15 +268,16 @@ This image disables browser-triggered archiving by default
 enabled to generate reports.
 
 The Compose example includes an `archiver` service that runs Matomo's archive
-command as `www-data` with BusyBox cron, using the required `MATOMO_ARCHIVE_SCHEDULE` from `.env`.
-The example schedule runs every five minutes; use a five-field cron schedule such
-as `*/15 * * * *` to run every 15 minutes. Write Sunday as `0`: BusyBox cron
-rejects `7` in the weekday field, so the service refuses to start with it. The service shares the web
-container's state, configuration and custom plugins. Schedules use the container's
+command as `www-data` with
+[supercronic](https://github.com/aptible/supercronic), a cron program made for
+containers, using the required `MATOMO_ARCHIVE_SCHEDULE` from `.env`. Alpine's
+BusyBox cron is not used because it must run as root to start jobs. The example
+schedule runs every five minutes; use a five-field cron schedule such as
+`*/15 * * * *` to run every 15 minutes. The service shares the `matomo`
+service's state, configuration and custom plugins. Schedules use the container's
 timezone (UTC by default). Output and errors from each run appear in
-`docker compose logs archiver`; no output is expected before the first run.
-Cron opens the container log as root, then the Matomo console switches to
-`www-data` before Matomo loads, as it does for all console commands.
+`docker compose logs archiver`; no output is expected before the first run. If a
+run is still going when the next one is due, supercronic skips the new one.
 For deployments without the example service, schedule the command separately:
 
 ```sh
@@ -275,12 +292,12 @@ Only application **state**, not application code, is persistent:
 
 | Container path | Purpose | Mount |
 | --- | --- | --- |
-| `/var/lib/matomo` | Installation config, GeoIP databases, published Tag Manager containers, custom logos | Writable named volume |
+| `/var/lib/matomo` | Installation config, GeoIP databases, published Tag Manager containers, custom logos, tracker files | Writable named volume; read-only in `web` |
 | `/etc/matomo` | Operator-supplied `common.config.ini.php` | Read-only host directory |
 | `/opt/matomo/plugins` | Custom plugin directories | Read-only host directory |
-| `/etc/nginx/custom-conf` | Optional additional nginx configuration for Matomo's site | Read-only host directory |
+| `/etc/nginx/custom-conf` (`web` service) | Optional additional nginx configuration for Matomo's site | Read-only host directory |
 | `/usr/local/etc/php/custom-conf` | Optional additional PHP `.ini` configuration | Read-only host directory |
-| `/var/www/html` | Matomo release, bundled plugins and upstream defaults | **Do not mount** |
+| `/var/www/html` | Matomo release, bundled plugins and upstream defaults | **Do not mount**; `web` mounts it from the image |
 | `/var/www/html/tmp` | Caches, sessions, temporary assets and logs | Container-local; do not persist across image upgrades |
 
 Matomo's supported `PIWIK_USER_PATH` separates installation state from the
@@ -335,30 +352,47 @@ only a host file's contents change. An empty `/etc/matomo` directory
 (no `common.config.ini.php` file) is supported and falls back to upstream defaults.
 Invalid common INI and conflicting custom plugins fail startup explicitly.
 
-The entrypoint initializes and owns **only** `/var/lib/matomo` as `www-data`
-(UID/GID 82, Alpine's standard). It does not change ownership of the read-only host mounts. Keep
-those readable/traversable by the web-server user. Treat state configuration as
-trusted and secret: it contains database credentials and Matomo's salts.
+The image runs as `www-data` (UID/GID 82, Alpine's standard) and never needs
+root. A new named volume copies the ownership of the image's `/var/lib/matomo`,
+so it belongs to `www-data` automatically. If you use a host folder or a volume
+created by another image instead, make it belong to UID and GID 82 first, for
+example with `sudo chown -R 82:82 <folder>`; otherwise the container stops with
+a message saying so. Keep the read-only host mounts readable by UID 82, and the
+plugins folder also readable by the nginx image's `nginx` user (UID 101). Treat
+state configuration as trusted and secret: it contains database credentials and
+Matomo's salts.
 
-Matomo console commands started as root switch to `www-data` before Matomo
-loads, including when using `docker compose exec`. Both `console` and
-`php console` work. Commands already started as another non-root user keep
-that user. Other PHP scripts do not switch users.
+Console commands run as `www-data` by default, including with
+`docker compose exec` and `docker compose run`, so files Matomo creates always
+have the right owner. Both `console` and `php console` work. Do not run them
+with `--user root`: files created as root can stop Matomo from updating them.
 
 ### Podman
 
-Rootless Podman is supported using its normal user namespace: container root
-is not host root. Do not override the container user on the first start; the
-startup of nginx and PHP-FPM and state initialization expect container root.
-PHP-FPM workers run as `www-data`; nginx workers run as Alpine's `nginx` user,
-which the nginx package adds to the `www-data` group. For SELinux, `:Z` labels a mount for one
-container; use `:z` when intentionally sharing directories with other
-containers. The example uses `:z` for `config` and `plugins`, which are mounted
-by both `matomo` and `archiver`, and `:Z` for the optional nginx and PHP
-configuration directories, which are mounted only by `matomo`. These options
-relabel host paths, so use them only with dedicated deployment directories,
-not broad host directories. Named volumes avoid manual UID mapping for writable
-state.
+The example works with rootless Podman. Nothing in it needs root, and nginx
+uses the DNS server of whichever runtime starts it. Two settings differ from
+Docker:
+
+- **Use podman-compose.** Docker Compose can talk to Podman, but it refuses
+  image mounts there, because Podman's Docker-compatible interface reports an
+  older Docker version. `podman compose` uses Docker Compose when both are
+  installed; select podman-compose with `PODMAN_COMPOSE_PROVIDER=podman-compose`
+  or run `podman-compose` directly.
+- **Set `IMAGE_SUBPATH_PREFIX=/` in `.env`.** Podman requires paths inside an
+  image mount to start with `/`, while Docker rejects that, so the example adds
+  the prefix from this setting.
+
+On macOS and Windows, Podman runs containers in a virtual machine and shares
+host folders with it. With Podman 6.2 on macOS, a file replaced in a shared
+folder, as editors and deployment tools do, disappeared inside the container
+until it was restarted. Podman on Linux uses the folders directly and is not
+affected.
+
+For SELinux, the example's mount options still apply: `:Z` labels a mount for
+one container, and `:z` shares it. The example uses `:z` for `config` and
+`plugins`, which several services mount, and `:Z` for the optional nginx and PHP
+configuration directories, which only one service mounts. These options relabel
+host paths, so use them only with dedicated deployment directories.
 
 ## Custom nginx Configuration
 
@@ -371,46 +405,42 @@ contain:
 add_header X-Content-Type-Options "nosniff" always;
 ```
 
-Uncomment the optional `nginx-conf` directory mount in your Compose file, then
-validate and recreate the service:
+Uncomment the optional `nginx-conf` directory mount in the `web` service of
+your Compose file, then validate and recreate the service:
 
 ```sh
-docker compose run --rm --no-deps matomo nginx -t
-docker compose up -d --force-recreate matomo
+docker compose run --rm --no-deps web nginx -t
+docker compose up -d --force-recreate web
 ```
 
 nginx includes the directory's `.conf` files at the end of Matomo's `server`
 block, so they can contain directives that are valid there, such as
 `add_header`, `location` blocks and settings like `client_max_body_size`; an
 empty or absent directory is allowed. Invalid configuration prevents nginx from
-starting, which stops the container. Recreate or restart the container after
-edits because nginx loads settings at startup. The directory mount keeps
-replacement files visible inside the container. Custom directives are trusted
-and can override or weaken the image's access protections. Do not mount over
-`/etc/nginx/http.d`, as that would hide the image's site configuration.
+starting, which stops the `web` container. Restart `web` after edits because
+nginx loads settings at startup. The directory mount keeps replacement files
+visible inside the container. Custom directives are trusted and can override or
+weaken the access rules. Do not mount over `/etc/nginx/templates`, as that
+would hide Matomo's site configuration.
 
-The image enables nginx's `add_header_inherit merge`, so headers added in custom
-configuration also appear on responses whose own location adds headers, such as
-static files. Without it, nginx would silently drop them there.
+nginx's own defaults apply where Matomo's example sets nothing. For example,
+request bodies are limited to 1 MB; raise `client_max_body_size` here if large
+bulk tracking requests or uploads are rejected with status 413.
+
+nginx only adds a `server`-level `add_header` to responses from locations that
+add no headers of their own. Matomo's example adds caching headers to static
+files, so its security headers, and yours, are missing from those responses. To
+add them everywhere, put `add_header_inherit merge;` in your custom
+configuration.
 
 nginx matches regular-expression `location` blocks in the order they appear and
 uses the first match, so a custom regular-expression location is checked after
-all of the image's rules. Use an exact (`=`) or prefix location (with `^~` to
-skip the regular-expression checks) when a custom location must take
-precedence.
+all of Matomo's and the image's rules. Use an exact (`=`) or prefix location
+(with `^~` to skip the regular-expression checks) when a custom location must
+take precedence.
 
-The image uses Alpine's `nginx` package with its default modules. To add an
-Alpine-packaged dynamic module, build a small image on top of this one:
-
-```dockerfile
-FROM ghcr.io/tuuliplus/matomo-image-nginx:matomo-6.0.0-image-0.1.0
-RUN apk add --no-cache nginx-mod-http-headers-more
-```
-
-Replace the tag with the exact image version you deploy, then build and use
-this derived image in your Compose file. Alpine's module packages load
-themselves through `/etc/nginx/modules`. Check the result with `nginx -V` and
-validate configuration with `nginx -t`.
+The example uses the official image's `alpine-slim` variant, as Matomo's
+example does. The `alpine` variant adds nginx's optional dynamic modules.
 
 ## Custom PHP Configuration
 
@@ -430,18 +460,19 @@ docker compose up -d --force-recreate matomo
 docker compose exec matomo php -r 'echo ini_get("memory_limit"), PHP_EOL;'
 ```
 
-At startup, the directory's regular `.ini` files are copied into PHP's scanned
-configuration directory with names that make them load after the image's
-settings. PHP reads its configuration when it starts, so restart the container
-after adding, changing, or removing `.ini` files for the changes to take effect:
+PHP reads the directory's `.ini` files itself, after the image's settings,
+through PHP's `PHP_INI_SCAN_DIR` setting. This applies to PHP-FPM and to
+console commands. PHP-FPM reads its configuration when it starts, so restart the
+container after adding, changing, or removing `.ini` files for the changes to
+take effect:
 
 ```sh
 docker compose restart matomo
 ```
 
-Recreation is only needed if you change the Compose mount or the image. Invalid
-or unsupported settings can prevent PHP from starting. Mount the
-directory, not one file; directories and symlinks inside it are rejected.
+Recreation is only needed if you change the Compose mount or the image. PHP
+only warns about invalid settings, so the container checks them at startup and
+stops instead of running without them. Mount the directory, not one file.
 
 ## Custom Plugins
 
@@ -458,8 +489,9 @@ plugins/
 ```
 
 Matomo's native `MATOMO_PLUGIN_DIRS` loads bundled plugins from the image and
-custom plugins from `/opt/matomo/plugins`. nginx serves allowed custom assets
-under `/custom-plugins/` through a link in the release folder. No bundled plugin directory is hidden by a mount.
+custom plugins from `/opt/matomo/plugins`. The `web` service mounts the same
+folder and serves allowed custom assets under `/custom-plugins/` through a link
+in the release folder. No bundled plugin directory is hidden by a mount.
 Custom plugins cannot replace bundled plugin names, and top-level symlink
 plugins are rejected to avoid ambiguous mount targets.
 
@@ -502,7 +534,7 @@ To build locally instead of pulling from GHCR:
 docker build --pull -t matomo-image-nginx:local .
 ```
 
-Set the Compose service's `image` to `matomo-image-nginx:local`. A specific
+Set `x-matomo-image` in your Compose file to `matomo-image-nginx:local`; the `web` service mounts from the same image. A specific
 release can be built with `--build-arg MATOMO_VERSION=5.14.3`; the default local
 build stays at the Matomo 6 baseline in the Dockerfile, whereas publishing CI
 resolves both the latest Matomo 5 and current stable releases.
@@ -515,10 +547,11 @@ so changing the base image only requires one edit there.
 Install the release tooling and run the unit tests with the Node.js version
 from [.nvmrc](.nvmrc) (`nvm use` to select it).
 The version-history tests require the full repository history.
-The image integration tests require `sh`, `jq`,
-Docker or Podman with image-build support, a compatible Compose command, `curl`
-and `openssl`. For Podman, build the test image with Podman before running the
-integration test.
+The image integration tests require `sh`, `jq`, `curl`, `openssl` and either
+Docker with a Compose version that supports image mounts, or Podman with
+podman-compose. For Podman, build or load the test image into Podman first,
+and run the test on Linux (on macOS, inside `podman machine ssh`), because
+replaced files in folders shared from macOS do not reach the containers.
 
 ```sh
 npm ci --ignore-scripts
@@ -527,9 +560,9 @@ docker build --pull -t matomo-image-nginx:test .
 sh tests/image.sh matomo-image-nginx:test
 docker build --pull --build-arg MATOMO_VERSION=5.14.3 -t matomo-image-nginx:test-5 .
 sh tests/image.sh matomo-image-nginx:test-5
-# On a Podman host:
+# With Podman:
 podman build --pull -t matomo-image-nginx:test .
-CONTAINER_RUNTIME=podman sh tests/image.sh matomo-image-nginx:test
+CONTAINER_RUNTIME=podman PODMAN_COMPOSE_PROVIDER=podman-compose sh tests/image.sh localhost/matomo-image-nginx:test
 ```
 
 The integration test creates and removes its own containers, network and state
@@ -539,8 +572,9 @@ temporary host directories, and an ephemeral host port, leaving the example
 unchanged. It checks:
 
 - PHP/client availability and installer access.
+- PHP-FPM, console commands and the archiver running as `www-data`.
 - A real MariaDB installation and CLI migrations.
-- Plugin activation and autoloading.
+- Plugin activation and autoloading, and nginx serving the regenerated tracker.
 - Common/local configuration precedence.
 - A Matomo status report with no errors.
 - Atomic directory-mounted configuration replacement.
@@ -551,55 +585,67 @@ unchanged. It checks:
 - Startup failures for invalid nginx and INI configuration and plugin
   collisions.
 
-The tests require Docker Compose; for Podman, `podman compose` must have a
-compatible Compose provider installed. The derivative-image check tests
+The derivative-image check tests
 upgrade storage semantics, not a migration between two real Matomo releases;
 future release builds run the same acceptance tests.
 
 ## Default Access Policy and Design Choices
 
-- nginx does not read Matomo's `.htaccess` files. The site configuration in
-  [`image/matomo.nginx.conf`](image/matomo.nginx.conf) follows Matomo's official
-  [nginx configuration](https://github.com/matomo-org/matomo-nginx): only
-  Matomo's PHP entry points (`index.php`, `matomo.php`, `piwik.php`,
-  `js/index.php` and the Heatmap plugin's `configs.php`) run; all other PHP
-  files are denied. `config`, `tmp`, `core` and `lang` are denied, and library,
-  plugin and `misc` folders serve only Matomo's list of static file types.
-  HTTPS, its redirect and the upstream example's extra security headers are
-  left to a reverse proxy, as in the Apache image. Unlike the Apache image,
-  Matomo's web-cron entrypoint `misc/cron/archive.php` is not reachable, because
-  the upstream nginx configuration does not allow it; use the `archiver` service.
-- The image also blocks dotpaths, such as hidden files and folders inside
-  plugins, which the static-file rule would otherwise serve. Directory listing
-  is off by nginx's default.
-- Alpine's `nginx.conf` already sets `server_tokens off`, so responses
-  advertise only `nginx`, and nginx error pages omit its version.
-- PHP-FPM listens only on `127.0.0.1:9000` inside the container. The base image
-  listens on all interfaces for setups where nginx runs in a separate container;
-  here, that would let other containers on the network run PHP directly and
-  bypass nginx's rules. PHP-FPM's `clear_env` is turned off so Matomo receives
-  the container environment, including `MATOMO_PLUGIN_DIRS` and the installer's
-  `MATOMO_DATABASE_*` values.
-- nginx's 1 MB request-body limit is removed so PHP's `post_max_size` decides,
-  as with Apache. Large bulk tracking requests would otherwise be rejected.
-- Host-mounted plugins are served through the `/var/www/html/custom-plugins`
-  link to `/opt/matomo/plugins` and get the same rules as bundled plugins;
-  plugin-local `.htaccess` files have no effect and are blocked as dotpaths.
-  Persistent Tag Manager files are served from their storage folder through a
-  narrow `/js/container_*` alias outside the release tree, and the `/tagmanager`
-  storage link itself is denied.
-  Published Tag Manager JavaScript and JSON files use
-  `Cache-Control: max-age=60, must-revalidate`, limiting browser reuse to one
-  minute before checking for updates. Previews use Matomo's
-  `private, no-cache, no-store` policy.
-  The logo directory's symlink is covered by the `misc` rules: allowed static
-  files are public and PHP files remain denied, without additional logo-specific
-  rules.
-- The container's main command, `matomo-web`, starts PHP-FPM and nginx and
-  stops both when the container stops. If either exits on its own, it stops
-  the other and the container exits with an error, so its restart policy can
-  replace it instead of leaving a half-working container. This avoids a
-  separate process supervisor.
+- nginx and PHP-FPM run in separate containers, each with its official
+  image's normal main process, so no custom process supervisor is needed and
+  each can be restarted, updated and logged on its own. The `web` container
+  mounts Matomo's code from the image rather than from a shared volume, so an
+  image upgrade cannot leave old code behind in a volume.
+- nginx does not read Matomo's `.htaccess` files. The site configuration,
+  [`image/nginx/default.conf.template`](image/nginx/default.conf.template), is a
+  copy of
+  [Matomo's nginx example for containers](https://github.com/matomo-org/docker/blob/master/.examples/nginx/matomo.conf)
+  that this project maintains. Matomo rarely changes that
+  example (two commits, in 2019 and 2025) and does not publish nginx rules with its
+  releases, so the copy is not updated automatically. Comments in the file name
+  the commit it was copied from and mark each change, so it can be compared
+  when Matomo changes its example. Matomo's rules: only Matomo's PHP entry points (`index.php`, `matomo.php`,
+  `piwik.php`, `js/index.php` and the Heatmap plugin's `configs.php`) run; all
+  other PHP files are denied. `config`, `tmp`, `core` and `lang` are denied,
+  and library, plugin and `misc` folders serve only Matomo's list of static
+  file types. HTTPS and its redirect are left to a reverse proxy. Matomo's
+  web-cron entrypoint `misc/cron/archive.php` is not reachable; use the
+  `archiver` service.
+- Changes to Matomo's example:
+  - nginx looks up the PHP service with the container's own DNS server instead
+    of Docker's fixed `127.0.0.11`, which Podman does not use. The file is a
+    template: the nginx image's standard startup fills in the DNS server from
+    `/etc/resolv.conf` and replaces its placeholder site with the result.
+  - PHP requests go to the `matomo` service instead of the example's `app`.
+  - Matomo's rule for Tag Manager previews in `js/` is replaced by the Tag
+    Manager rules below, and the additions below are placed before or after
+    Matomo's rules as their comments explain.
+
+  The image ships the file in `/usr/local/share/matomo/nginx`, which `web`
+  mounts as `/etc/nginx/templates`.
+- Required additions: Tag Manager containers are saved in
+  `/var/lib/matomo/tagmanager`, because the code is read-only, and served at
+  their usual `/js/container_*` addresses through an nginx alias. Published
+  containers use `Cache-Control: max-age=60, must-revalidate`, limiting browser
+  reuse to one minute before checking for updates; previews use Matomo's
+  `private, no-cache, no-store` policy. Custom plugins, served through the
+  `/var/www/html/custom-plugins` link to `/opt/matomo/plugins`, get the same
+  rules as bundled plugins: static files are public, everything else is denied.
+- Optional hardening: hidden files and folders, such as `.git` in a plugin
+  checkout, are denied (the example only denies `.ht` files), and
+  `server_tokens off` hides nginx's version in headers and error pages.
+  Directory listing is off by nginx's default. Logos are covered by the
+  example's `misc` rules: allowed static files are public and PHP files remain
+  denied.
+- PHP-FPM listens on port 9000 on the Compose network, as in the base image, so
+  the `web` container can reach it. The port is not published. Any container on
+  the same network could send it requests directly, bypassing nginx's rules, so
+  keep unrelated containers off that network. PHP-FPM's `clear_env` is turned
+  off so Matomo receives the container environment, including
+  `MATOMO_PLUGIN_DIRS` and the installer's `MATOMO_DATABASE_*` values.
+- PHP-FPM, console commands and the archiver run as `www-data`. PHP-FPM logs a
+  notice at startup that its pool's `user` and `group` settings are ignored
+  when it does not start as root; this is expected.
 - Matomo code and bundled plugins are root-owned and not writable by PHP.
   Matomo's own `Filechecks::canAutoUpdate()` therefore rejects code updates,
   independently of an operator overriding `enable_auto_update`. Writable state,
@@ -616,9 +662,11 @@ future release builds run the same acceptance tests.
   `F529A27008477483777FC23D63BB30D0E5D2C749`. Downloads and signature failures
   stop the build. GnuPG stays in a separate build stage; added extension build libraries
   are removed from the runtime image.
-- The health check verifies HTTP delivery of the tracker script by nginx. It is a
-  web-server liveness check, **not** proof of database connectivity or successful
-  migrations. Monitor tracking and database health separately.
+- The `web` service's health check in the Compose example verifies HTTP
+  delivery of the tracker script by nginx. It is a web-server liveness check,
+  **not** proof of PHP-FPM or database connectivity or successful migrations.
+  Monitor tracking and database health separately. The image itself has no
+  health check, as PHP-FPM does not answer HTTP.
 
 These are filesystem and HTTP-access protections, not a guarantee against every
 vulnerability. Mounted PHP plugins are trusted executable code. Host access,
@@ -657,8 +705,10 @@ are documented here instead of adding invalid comments or nonstandard keys:
 
 - [Official Matomo FPM Alpine Dockerfile](https://github.com/matomo-org/docker/blob/master/fpm-alpine/Dockerfile):
   PHP baseline, extensions and signature verification.
-- [Matomo's official nginx configuration](https://github.com/matomo-org/matomo-nginx):
-  the access rules this image's site configuration follows.
+- [Matomo's nginx example for containers](https://github.com/matomo-org/docker/tree/master/.examples/nginx):
+  the site configuration and the two-container layout. Matomo's general
+  [nginx configuration](https://github.com/matomo-org/matomo-nginx) has the
+  same rules for servers outside containers.
 - [Matomo configuration chain](https://github.com/matomo-org/matomo/blob/6.0.0/core/Application/Kernel/GlobalSettingsProvider.php)
   and [INI merge semantics](https://github.com/matomo-org/matomo/blob/6.0.0/core/Config/IniFileChain.php).
 - [Native external plugin directories](https://github.com/matomo-org/matomo/blob/6.0.0/core/Plugin/Manager.php).

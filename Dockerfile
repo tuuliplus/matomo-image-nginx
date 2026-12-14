@@ -2,7 +2,7 @@
 ARG MATOMO_VERSION=6.0.0
 
 # Share one pinned base image between both stages so updates only need one edit.
-# The suffix pins Alpine Linux 3.25, which supplies nginx and the other system packages.
+# The suffix pins Alpine Linux 3.25, which supplies the other system packages.
 ARG PHP_IMAGE=php:8.4.28-fpm-alpine3.25
 
 # Check the download in a separate build stage so verification tools stay out of the final image.
@@ -43,11 +43,9 @@ ARG MATOMO_VERSION
 # Give the image a readable name when it is listed in a registry.
 LABEL org.opencontainers.image.title="Matomo nginx" \
       # Explain how this image is used without implying it is the official Matomo image.
-      org.opencontainers.image.description="Image-managed Matomo with directory-mounted configuration and plugins" \
+      org.opencontainers.image.description="Image-managed Matomo on PHP-FPM, with site configuration for the official nginx image" \
       # Help users find the source and connect the GitHub package to this repository.
-      org.opencontainers.image.source="https://github.com/tuuliplus/matomo-image-nginx" \
-      # Show the included Matomo version even if the registry tag later points to a different build.
-      org.opencontainers.image.version="${MATOMO_VERSION}"
+      org.opencontainers.image.source="https://github.com/tuuliplus/matomo-image-nginx"
 
 # Let users check the included Matomo version from the container's environment.
 ENV MATOMO_VERSION="${MATOMO_VERSION}" \
@@ -56,9 +54,9 @@ ENV MATOMO_VERSION="${MATOMO_VERSION}" \
 
 # Stop on errors so missing dependencies cannot produce a seemingly successful build.
 RUN set -eux; \
-    # The PHP-FPM image has no web server, so add Alpine's nginx package to serve requests.
     # Provide MySQL-compatible clients from MariaDB for ExtraTools database commands.
-    apk add --no-cache nginx mariadb-client; \
+    # Add supercronic to run scheduled archiving as www-data; BusyBox cron must run as root.
+    apk add --no-cache mariadb-client supercronic; \
     # Group compilers and headers so they can be removed together once PHP features are built.
     apk add --no-cache --virtual .build-deps $PHPIZE_DEPS \
         # Supply the files needed to build PHP's image and ZIP support.
@@ -82,11 +80,6 @@ RUN set -eux; \
     apk del --no-network .build-deps; \
     # Use PHP's production defaults so we only need to maintain our own small changes.
     cp "$PHP_INI_DIR/php.ini-production" "$PHP_INI_DIR/php.ini"; \
-    # Send nginx logs to the container log, as the official nginx image does, instead of files that grow unseen.
-    ln -sf /dev/stdout /var/log/nginx/access.log; \
-    ln -sf /dev/stderr /var/log/nginx/error.log; \
-    # Remove the package's placeholder site so only Matomo's site answers on port 80.
-    rm /etc/nginx/http.d/default.conf; \
     # Fail the build if a required PHP feature is missing after compilation and cleanup.
     php -r 'foreach (["bcmath", "gd", "mbstring", "mysqli", "pdo_mysql", "zip", "json", "posix"] as $extension) { if (!extension_loaded($extension)) { throw new RuntimeException("Missing extension: " . $extension); } }'
 
@@ -96,7 +89,7 @@ COPY --from=matomo-source /release/ /var/www/html/
 COPY image/bootstrap.php /var/www/html/bootstrap.php
 # Keep our storage settings read-only and separate from the user's saved configuration.
 COPY image/config.php /usr/local/share/matomo/config.php
-# Run Matomo's archive command from cron; the console itself switches to the web-server user.
+# Run Matomo's archive command from cron.
 COPY --chmod=755 image/matomo-archive /usr/local/bin/matomo-archive
 # Prepare the configurable cron service without changing the web-server entrypoint.
 COPY --chmod=755 image/matomo-cron /usr/local/bin/matomo-cron
@@ -110,12 +103,11 @@ COPY LICENSE /usr/local/share/matomo/LICENSE.image
 COPY image/common.config.ini.php /etc/matomo/common.config.ini.php
 # Apply Matomo-specific PHP settings without replacing PHP's production defaults.
 COPY image/matomo.ini /usr/local/etc/php/conf.d/matomo.ini
-# Apply the access rules before anyone can reach the web installer.
-COPY image/matomo.nginx.conf /etc/nginx/http.d/matomo.conf
-# Keep PHP-FPM private to this container and pass the container environment to Matomo.
+# Ship the nginx site configuration with the code it protects, so both change together.
+# The nginx container mounts this folder from the image as /etc/nginx/templates.
+COPY image/nginx/ /usr/local/share/matomo/nginx/
+# Pass the container environment to Matomo.
 COPY image/php-fpm-matomo.conf /usr/local/etc/php-fpm.d/zz-matomo.conf
-# Run nginx and PHP-FPM together as the container's main command.
-COPY --chmod=755 image/matomo-web /usr/local/bin/matomo-web
 # Make the startup script executable even if the source checkout did not preserve permissions.
 COPY --chmod=755 image/matomo-entrypoint /usr/local/bin/matomo-entrypoint
 
@@ -127,12 +119,18 @@ RUN set -eux; \
     chmod -R go-w /var/www/html; \
     # Let Matomo write caches and temporary files without making the rest of the application writable.
     chown -R www-data:www-data /var/www/html/tmp; \
-    # Let plugins add tracking features by regenerating these two JavaScript tracker files.
-    chown www-data:www-data /var/www/html/matomo.js /var/www/html/piwik.js; \
+    # Plugins add tracking features by regenerating these two JavaScript tracker files.
+    # Keep the release copies for new saved data, and link to the copies in saved data,
+    # which Matomo can rewrite and the nginx container can serve.
+    mkdir /usr/local/share/matomo/tracker; \
+    for tracker in matomo.js piwik.js; do \
+        mv "/var/www/html/$tracker" "/usr/local/share/matomo/tracker/$tracker"; \
+        ln -s "/var/lib/matomo/tracker/$tracker" "/var/www/html/$tracker"; \
+    done; \
     # Keep saved data and custom plugins in separate locations so neither hides application code.
+    # Let www-data own the saved-data folder; a new named volume copies this ownership on first use.
     mkdir -p /var/lib/matomo /opt/matomo/plugins; \
-    # Provide an empty directory for optional host-mounted nginx configuration.
-    mkdir -p /etc/nginx/custom-conf; \
+    chown www-data:www-data /var/lib/matomo; \
     # Provide an empty directory for optional host-mounted PHP configuration.
     mkdir -p /usr/local/etc/php/custom-conf; \
     # Make the upstream console available by name without changing its application path.
@@ -147,17 +145,17 @@ RUN set -eux; \
     ln -s /var/lib/matomo/misc/user /var/www/html/misc/user; \
     # Serve static files of custom plugins at the URL prefix Matomo uses for them.
     ln -s /opt/matomo/plugins /var/www/html/custom-plugins; \
-    # Catch invalid nginx and PHP-FPM settings during the build rather than when the image is deployed.
-    nginx -t; \
+    # Catch invalid PHP-FPM settings during the build rather than when the image is deployed.
     php-fpm -t
 
-# Give the web server 30 seconds to start and limit each check to 5 seconds so a stuck request ends quickly.
-# Check the web server without needing a finished installation, so new containers can be healthy.
-HEALTHCHECK --timeout=5s --start-period=30s \
-    # Request a bundled tracker file to detect web-server errors without depending on the database.
-    CMD curl --fail --silent --show-error http://127.0.0.1/matomo.js -o /dev/null || exit 1
+# Read optional host-mounted PHP settings after the image's own, without copying them at startup.
+ENV PHP_INI_SCAN_DIR="/usr/local/etc/php/conf.d:/usr/local/etc/php/custom-conf"
 
-# Prepare saved-data folders and check mounted settings before starting the web server.
+# Run PHP-FPM, the archiver and console commands as the web-server user, so files Matomo writes
+# always have the right owner and no process needs root.
+USER www-data
+
+# Prepare saved-data folders and check mounted settings before starting PHP-FPM.
 ENTRYPOINT ["matomo-entrypoint"]
-# Run nginx and PHP-FPM so stopping the container stops both, and either one failing stops the container.
-CMD ["matomo-web"]
+# Setting an entrypoint clears the base image's command, so name PHP-FPM again.
+CMD ["php-fpm"]

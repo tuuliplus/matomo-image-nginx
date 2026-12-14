@@ -1,10 +1,60 @@
 # Copy this example to compose.yaml and adjust it for your installation.
-# Keep Matomo and its database together for a simple starting setup.
-# Keep both Matomo services on the same release by changing this image tag once.
+# Keep Matomo, its web server and its database together for a simple starting setup.
+# Keep all Matomo services on the same release by changing this image tag once.
 x-matomo-image: &matomo-image ghcr.io/tuuliplus/matomo-image-nginx:matomo-6.0.0-image-0.1.0
 
 services:
-  # Use this name so the commands in the README work without changes.
+  # Answer web requests: serve Matomo's static files and pass PHP requests to the matomo service.
+  web:
+    # Use the official nginx image; pin the version so upgrades happen when you choose.
+    image: nginx:1.30.9-alpine-slim
+    # Make Matomo available in a browser or through a reverse proxy.
+    ports:
+      # This also makes the installer publicly available.
+      - "80:80"
+    volumes:
+      # Read Matomo's files and nginx site configuration straight from the Matomo image, so
+      # both always match the PHP service's release without copying code into a volume.
+      # Docker requires paths inside the image without a leading "/", Podman with one; see .env.
+      - type: image
+        source: *matomo-image
+        target: /var/www/html
+        image:
+          subpath: ${IMAGE_SUBPATH_PREFIX:-}var/www/html
+      # Provide Matomo's site configuration as a template; nginx fills in its DNS server and
+      # replaces its placeholder site with the result when it starts.
+      - type: image
+        source: *matomo-image
+        target: /etc/nginx/templates
+        image:
+          subpath: ${IMAGE_SUBPATH_PREFIX:-}usr/local/share/matomo/nginx
+      # Serve tracker files, Tag Manager containers and logos that Matomo saves; nginx only reads.
+      - matomo-state:/var/lib/matomo:ro
+      # Serve the images, scripts and styles of your own plugins.
+      - ./plugins:/opt/matomo/plugins:ro,z
+      # Optional: mount a directory of additional nginx .conf files for Matomo's site.
+      # - ./nginx-conf:/etc/nginx/custom-conf:ro,Z
+    environment:
+      # Find the matomo service through the DNS server of the container network, which
+      # differs between Docker and Podman.
+      NGINX_ENTRYPOINT_LOCAL_RESOLVERS: "1"
+      # Fill in only that value, so nginx variables such as $uri in the template stay intact.
+      NGINX_ENVSUBST_FILTER: NGINX_LOCAL_RESOLVERS
+    # Start PHP first: nginx looks up the matomo service, and the matomo service prepares
+    # the saved-data volume with the right owner before nginx mounts it.
+    depends_on:
+      - matomo
+    # Request a tracker file to check that nginx is serving Matomo, without depending on the
+    # database or a finished installation.
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--spider", "http://127.0.0.1/matomo.js"]
+      timeout: 5s
+      start_period: 30s
+    # Restart after a crash or reboot, unless you stopped the service yourself.
+    restart: unless-stopped
+
+  # Run Matomo's PHP code. Use this name so the commands in the README work without changes,
+  # and because Matomo's nginx configuration sends PHP requests to it.
   matomo:
     image: *matomo-image
     # Prefill the web installer with the database settings used below.
@@ -18,11 +68,6 @@ services:
       MATOMO_DATABASE_PASSWORD: ${MATOMO_DB_PASSWORD:?Set MATOMO_DB_PASSWORD in .env}
       # Select the database engine provided by this example.
       MATOMO_DATABASE_SCHEMA: Mariadb
-    # Make Matomo available in a browser or through a reverse proxy.
-    ports:
-      # Use the same port inside and outside the container for Matomo's self-checks.
-      # This also makes the installer publicly available.
-      - "80:80"
     # Keep saved data and custom settings separate from the code replaced during upgrades.
     volumes:
       # Keep Matomo's settings and generated files when the container is upgraded.
@@ -32,8 +77,6 @@ services:
       - ./config:/etc/matomo:ro,z
       # Load your own plugins without replacing those included in the image.
       - ./plugins:/opt/matomo/plugins:ro,z
-      # Optional: mount a directory of additional nginx .conf files for Matomo's site.
-      # - ./nginx-conf:/etc/nginx/custom-conf:ro,Z
       # Optional: mount a directory of additional PHP .ini files.
       # - ./php-conf:/usr/local/etc/php/custom-conf:ro,Z
     # Restart after a crash or reboot, unless you stopped the service yourself.
@@ -48,14 +91,11 @@ services:
       MATOMO_ARCHIVE_SCHEDULE: ${MATOMO_ARCHIVE_SCHEDULE:?Set MATOMO_ARCHIVE_SCHEDULE in .env}
     # Run the configured cron schedule in the foreground for container supervision.
     command: ["/usr/local/bin/matomo-cron"]
-    # Initialize the shared state through the web service before starting cron.
+    # Prepare the shared state through the matomo service before starting cron.
     depends_on:
       - matomo
-    # The image's HTTP healthcheck does not apply to this cron-only container.
-    healthcheck:
-      disable: true
     volumes:
-      # Use the same installation state as the web service.
+      # Use the same installation state as the matomo service.
       - matomo-state:/var/lib/matomo
       # Apply the same common settings and custom plugins during archiving.
       - ./config:/etc/matomo:ro,z

@@ -1,3 +1,3 @@
 # The cron service replaces this marker with MATOMO_ARCHIVE_SCHEDULE at startup.
-# Write to the container log; the Matomo console switches from root to www-data itself.
-@MATOMO_ARCHIVE_SCHEDULE@ /usr/local/bin/matomo-archive >> /proc/1/fd/1 2>&1
+# supercronic writes the command's output to the container log.
+@MATOMO_ARCHIVE_SCHEDULE@ /usr/local/bin/matomo-archive

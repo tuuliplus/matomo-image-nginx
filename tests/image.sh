@@ -18,6 +18,10 @@ sed \
     -e "s/^MARIADB_ROOT_PASSWORD=.*/MARIADB_ROOT_PASSWORD=$root_password/" \
     -e "s/^MATOMO_ARCHIVE_SCHEDULE=.*/MATOMO_ARCHIVE_SCHEDULE=$archive_schedule/" \
     "$root/example/.env.example" > "$temporary/.env"
+# Podman requires image-mount paths with a leading "/", Docker without one.
+if [ "$runtime" = podman ]; then
+    printf 'IMAGE_SUBPATH_PREFIX=/\n' >> "$temporary/.env"
+fi
 cp "$root/tests/fixtures/common.config.ini.php" "$temporary/config/common.config.ini.php"
 cp -R "$root/tests/fixtures/ImageTest" "$temporary/plugins/"
 printf 'memory_limit = 512M\n' > "$temporary/php-conf/custom.ini"
@@ -38,7 +42,7 @@ write_compose() {
     MATOMO_TEST_NGINX_CONF_DIR="$temporary/nginx-conf" \
     MATOMO_TEST_PHP_CONF_DIR="$temporary/php-conf" \
     awk '
-        /^  (matomo|archiver):$/ {
+        /^  (web|matomo|archiver):$/ {
             service = $1
             sub(/:$/, "", service)
             print
@@ -54,7 +58,7 @@ write_compose() {
             print
             next
         }
-        service == "matomo" && /^      - "80:80"$/ {
+        service == "web" && /^      - "80:80"$/ {
             print "      - \"127.0.0.1::80\""
             port_found = 1
             next
@@ -64,12 +68,12 @@ write_compose() {
             config_found++
             next
         }
-        (service == "matomo" || service == "archiver") && /^      - \.\/plugins:\/opt\/matomo\/plugins:ro,z$/ {
+        (service == "web" || service == "matomo" || service == "archiver") && /^      - \.\/plugins:\/opt\/matomo\/plugins:ro,z$/ {
             print "      - " ENVIRON["MATOMO_TEST_PLUGIN_DIR"] ":/opt/matomo/plugins:ro,z"
             plugins_found++
             next
         }
-        service == "matomo" && /^      # - \.\/nginx-conf:\/etc\/nginx\/custom-conf:ro,Z$/ {
+        service == "web" && /^      # - \.\/nginx-conf:\/etc\/nginx\/custom-conf:ro,Z$/ {
             print "      - " ENVIRON["MATOMO_TEST_NGINX_CONF_DIR"] ":/etc/nginx/custom-conf:ro,Z"
             nginx_found = 1
             next
@@ -81,7 +85,7 @@ write_compose() {
         }
         { print }
         END {
-            if (image_found != 1 || !port_found || config_found != 2 || plugins_found != 2 || !nginx_found || !php_conf_found) {
+            if (image_found != 1 || !port_found || config_found != 2 || plugins_found != 3 || !nginx_found || !php_conf_found) {
                 exit 1
             }
         }
@@ -95,14 +99,16 @@ matomo_exec() {
     compose exec -T matomo "$@"
 }
 
-matomo_exec_www_data() {
-    compose exec -T --user www-data matomo "$@"
+# podman-compose has no "cp" command, so stream files through exec instead.
+copy_to_matomo() {
+    matomo_exec sh -c 'cat > "$1"' sh "$2" < "$1"
 }
 
 cleanup() {
     status=$?
     trap - EXIT
     if [ "$status" -ne 0 ]; then
+        compose logs web >&2 || true
         compose logs matomo >&2 || true
         compose logs archiver >&2 || true
         compose logs database >&2 || true
@@ -144,8 +150,8 @@ packet_size="$(compose exec -T database sh -c \
 
 start() {
     write_compose "$1"
-    compose up -d --force-recreate matomo >/dev/null
-    port="$(compose port matomo 80 | head -n 1 | sed 's/.*://')"
+    compose up -d --force-recreate matomo web >/dev/null
+    port="$(compose port web 80 | head -n 1 | sed 's/.*://')"
     url="http://127.0.0.1:$port"
     attempt=0
     until curl -fsS "$url/matomo.js" -o /dev/null; do
@@ -170,7 +176,7 @@ cache_control() {
 }
 
 probe() {
-    matomo_exec_www_data php /tmp/image-config-test.php "$@"
+    matomo_exec php /tmp/image-config-test.php "$@"
 }
 
 access_policy() {
@@ -203,24 +209,28 @@ matomo_exec php -r 'exit(ini_get("memory_limit") === "512M" ? 0 : 1);'
 matomo_exec cmp /usr/local/share/matomo/misc-user-index.html \
     /var/lib/matomo/misc/user/index.html
 matomo_exec test ! -e /var/www/html/config/config.ini.php
-compose cp "$root/tests/fixtures/ImageTest/asset.js" matomo:/var/www/html/tmp/private.js
+copy_to_matomo "$root/tests/fixtures/ImageTest/asset.js" /var/www/html/tmp/private.js
 access_policy
 if tr -d '\r' < "$temporary/headers" | grep -qi '^X-Image-Test:'; then
     echo >&2 "Custom nginx header should not be present without a mount"
     exit 1
 fi
-compose cp "$root/tests/config.php" matomo:/tmp/image-config-test.php
-compose cp "$root/tests/install.php" matomo:/tmp/image-install-test.php
+copy_to_matomo "$root/tests/config.php" /tmp/image-config-test.php
+copy_to_matomo "$root/tests/install.php" /tmp/image-install-test.php
 matomo_exec php -r '
     foreach (["json", "gd", "mbstring", "mysqli", "pdo_mysql", "zip", "bcmath", "Zend OPcache"] as $extension) {
         if (!extension_loaded($extension)) throw new RuntimeException("Missing PHP extension: " . $extension);
     }
 '
 matomo_exec sh -c 'mysql --version; mysqldump --version; mysqladmin --version'
-matomo_exec nginx -t
+compose exec -T web nginx -t
 matomo_exec php-fpm -t
-# PHP-FPM must only be reachable through nginx inside the container.
-matomo_exec sh -c 'netstat -ltn | grep -q "127.0.0.1:9000 " && ! netstat -ltn | grep -q ":::9000 \|0.0.0.0:9000 "'
+# Every PHP-FPM process, including the master, runs as www-data.
+test "$(matomo_exec id -u)" = 82
+test "$(matomo_exec ps -o user= | sort -u)" = www-data
+# nginx serves the tracker file the matomo service keeps in saved data.
+matomo_exec cat /var/www/html/matomo.js > "$temporary/php-tracker.js"
+curl -fsS "$url/matomo.js" | cmp - "$temporary/php-tracker.js"
 
 http_status "/index.php?module=Installation&action=welcome" 200
 http_status "/index.php?module=Installation&action=systemCheck" 200
@@ -229,17 +239,16 @@ if grep -q "couldn&#039;t write\|couldn't write" "$temporary/response"; then
     exit 1
 fi
 probe en first
-matomo_exec_www_data php /tmp/image-install-test.php
-matomo_exec_www_data php console core:update --yes
-matomo_exec_www_data php console plugin:activate ImageTest
+matomo_exec php /tmp/image-install-test.php
+matomo_exec php console core:update --yes
+matomo_exec php console plugin:activate ImageTest
 matomo_exec php console image-test:identity /var/lib/matomo/php-console-identity
 matomo_exec console image-test:identity "/var/lib/matomo/path console identity"
 compose run --rm --no-deps matomo console image-test:identity /var/lib/matomo/run-console-identity
-matomo_exec_www_data console image-test:identity /var/lib/matomo/nonroot-console-identity
 # Alpine lists www-data as a member of its own group, so PHP may report group 82 twice;
 # compare each group once.
 groups="$(matomo_exec id -G www-data | tr ' ' '\n' | sort -u | tr '\n' ',')"
-for identity in php-console-identity "path console identity" run-console-identity nonroot-console-identity; do
+for identity in php-console-identity "path console identity" run-console-identity; do
     matomo_exec sh -c '
         identity="$(cat "$1")"
         test "${identity%:*}" = "82:82" \
@@ -247,31 +256,22 @@ for identity in php-console-identity "path console identity" run-console-identit
             && test "$(stat -c "%u:%g" "$1")" = "82:82"
     ' sh "/var/lib/matomo/$identity" "$groups"
 done
-matomo_exec php -r 'exit(posix_geteuid() === 0 ? 0 : 1);'
-"$runtime" run --rm --user 65534:65534 --entrypoint php "$image" -r \
-    '$_SERVER["SCRIPT_FILENAME"] = "/var/www/html/console"; require "/var/www/html/bootstrap.php"; exit(posix_geteuid() === 65534 ? 0 : 1);'
 if matomo_exec console no-such-command > "$temporary/console-error.log" 2>&1; then
     echo >&2 "Invalid console commands should fail"
     exit 1
 fi
-if matomo_exec php -d disable_functions=posix_setuid console --version > "$temporary/console-error.log" 2>&1; then
-    echo >&2 "Console should fail when privilege dropping is unavailable"
+# Activating a plugin regenerates the tracker; nginx must serve the new version.
+curl -fsS "$url/matomo.js" | grep -q 'window.matomoImageTestTracker = true;' || {
+    echo >&2 "nginx did not serve the tracker file regenerated with the test plugin"
     exit 1
-fi
-grep -q 'Matomo console requires the PHP POSIX function posix_setuid' "$temporary/console-error.log"
-if "$runtime" run --rm --cap-drop SETUID --entrypoint php "$image" console --version \
-    > "$temporary/console-error.log" 2>&1; then
-    echo >&2 "Console should fail when it cannot drop root privileges"
-    exit 1
-fi
-grep -q 'Could not run the Matomo console as www-data' "$temporary/console-error.log"
-matomo_exec_www_data php console config:set 'General.default_language="en"'
+}
+matomo_exec php console config:set 'General.default_language="en"'
 probe en first active
 compose up -d archiver
-compose exec -T archiver sh -c 'test "$(cat /proc/1/comm)" = crond'
+compose exec -T archiver sh -c 'test "$(cat /proc/1/comm)" = supercronic && test "$(id -u)" = 82'
 compose exec -T archiver grep -Fqx \
-    "$archive_schedule /usr/local/bin/matomo-archive >> /proc/1/fd/1 2>&1" \
-    /etc/crontabs/root
+    "$archive_schedule /usr/local/bin/matomo-archive" \
+    /tmp/matomo-archive.crontab
 attempt=0
 while :; do
     compose logs --no-color archiver > "$temporary/archiver.log"
@@ -286,7 +286,7 @@ while :; do
     }
     sleep 2
 done
-compose exec -T --user www-data archiver env PATH=/usr/bin:/bin \
+compose exec -T archiver env PATH=/usr/bin:/bin \
     /usr/local/bin/matomo-archive --force-idsites=1
 if MATOMO_ARCHIVE_SCHEDULE="99 * * * *" \
     compose run --rm --no-deps archiver > "$temporary/invalid-schedule.log" 2>&1; then
@@ -295,8 +295,8 @@ if MATOMO_ARCHIVE_SCHEDULE="99 * * * *" \
 fi
 grep -q 'MATOMO_ARCHIVE_SCHEDULE must be a valid five-field numeric cron schedule' \
     "$temporary/invalid-schedule.log"
-if ! matomo_exec_www_data php console diagnostics:run \
-    --matomo-domain=http://127.0.0.1 \
+if ! matomo_exec php console diagnostics:run \
+    --matomo-domain=http://web \
     > "$temporary/status-report" 2>&1; then
     cat "$temporary/status-report" >&2
     echo >&2 "Matomo status report failed"
@@ -308,7 +308,8 @@ if grep -Eiq '(^|[^[:alpha:]])ERROR([^[:alpha:]]|$)|[0-9]+ errors detected' \
     echo >&2 "Matomo status report contains errors"
     exit 1
 fi
-# The English locale leaves only HTTP/SSL and missing-GeoIP advisories.
+# The matomo container reaches nginx at the web service's name. The English locale
+# leaves only HTTP/SSL and missing-GeoIP advisories.
 warning_count="$(grep -Eio '(^|[^[:alpha:]])WARNING([^[:alpha:]]|$)' \
     "$temporary/status-report" | wc -l | tr -d '[:space:]')"
 if [ "$warning_count" -ne 2 ] \
@@ -319,28 +320,27 @@ if [ "$warning_count" -ne 2 ] \
     exit 1
 fi
 
-compose cp "$root/tests/fixtures/ImageTest/asset.js" matomo:/var/www/html/tmp/private.js
+copy_to_matomo "$root/tests/fixtures/ImageTest/asset.js" /var/www/html/tmp/private.js
 access_policy
 http_status "/matomo.php?idsite=1&rec=1&url=https%3A%2F%2Fexample.invalid%2F" 200
 
 cp "$root/tests/fixtures/replacement.config.ini.php" "$temporary/config/new.config.ini.php"
 mv "$temporary/config/new.config.ini.php" "$temporary/config/common.config.ini.php"
-matomo_exec_www_data php console core:clear-caches
+matomo_exec php console core:clear-caches
 probe en replacement
 
-matomo_exec_www_data sh -c '
+matomo_exec sh -c '
     printf "window.persisted = true;\n" > /var/lib/matomo/tagmanager/container_image_test.js
     printf "{\"persisted\":true}\n" > /var/lib/matomo/tagmanager/container_image_test.json
     printf "window.preview = true;\n" > /var/lib/matomo/tagmanager/container_image_test_preview.js
     printf "private\n" > /var/lib/matomo/geoip/private.mmdb
     cp /var/www/html/plugins/Morpheus/images/logo.svg /var/lib/matomo/misc/user/logo.svg
 '
-compose cp "$root/tests/fixtures/ImageTest/asset.js" matomo:/var/lib/matomo/misc/user/asset.js
-compose cp "$root/tests/fixtures/ImageTest/private.php" matomo:/var/lib/matomo/misc/user/private.php
-compose cp "$root/tests/fixtures/ImageTest/private.php" matomo:/var/lib/matomo/tagmanager/private.php
+copy_to_matomo "$root/tests/fixtures/ImageTest/asset.js" /var/lib/matomo/misc/user/asset.js
+copy_to_matomo "$root/tests/fixtures/ImageTest/private.php" /var/lib/matomo/misc/user/private.php
+copy_to_matomo "$root/tests/fixtures/ImageTest/private.php" /var/lib/matomo/tagmanager/private.php
 cache_control /js/container_image_test.js 'max-age=60, must-revalidate'
 cache_control /js/container_image_test.json 'max-age=60, must-revalidate'
-http_status /tagmanager/container_image_test.js 403
 http_status /js/private.php 403
 http_status /tagmanager/private.php 403
 http_status /misc/user/asset.js 200
@@ -349,7 +349,7 @@ http_status /misc/user/logo.svg 200
 cache_control /js/container_image_test_preview.js 'private, no-cache, no-store'
 
 "$runtime" build --platform "$platform" --build-arg "IMAGE=$image" -t "$upgrade" -f "$root/tests/fixtures/upgrade.Dockerfile" "$root/tests/fixtures"
-compose stop matomo >/dev/null
+compose stop web matomo >/dev/null
 printf 'add_header X-Image-Test "custom-config" always;\n' > "$temporary/nginx-conf/custom.conf"
 printf 'add_header X-Image-Second "second-config" always;\n' > "$temporary/nginx-conf/second.conf"
 printf 'invalid_nginx_directive on;\n' > "$temporary/nginx-conf/ignored.txt"
@@ -363,10 +363,10 @@ if ! tr -d '\r' < "$temporary/headers" | grep -qix 'X-Image-Second: second-confi
     echo >&2 "Second nginx configuration was not applied"
     exit 1
 fi
-compose cp "$root/tests/config.php" matomo:/tmp/image-config-test.php
+copy_to_matomo "$root/tests/config.php" /tmp/image-config-test.php
 probe en replacement upgraded
-matomo_exec_www_data php console core:update --yes
-matomo_exec_www_data php console custom-matomo-js:update
+matomo_exec php console core:update --yes
+matomo_exec php console custom-matomo-js:update
 cache_control /js/container_image_test.js 'max-age=60, must-revalidate'
 cache_control /js/container_image_test.json 'max-age=60, must-revalidate'
 cache_control /js/container_image_test_preview.js 'private, no-cache, no-store'
@@ -379,21 +379,21 @@ matomo_exec test ! -e /var/www/html/tmp/private.js
 
 printf 'add_header X-Image-Test "replacement" always;\n' > "$temporary/nginx-conf/new.conf"
 mv "$temporary/nginx-conf/new.conf" "$temporary/nginx-conf/custom.conf"
-compose restart matomo >/dev/null
-port="$(compose port matomo 80 | head -n 1 | sed 's/.*://')"
+compose restart web >/dev/null
+port="$(compose port web 80 | head -n 1 | sed 's/.*://')"
 url="http://127.0.0.1:$port"
 attempt=0
-until curl -fsS -D "$temporary/headers" -o /dev/null "$url/matomo.js" \
+until curl -fsS -D "$temporary/headers" -o /dev/null "$url/LICENSE" \
     && tr -d '\r' < "$temporary/headers" | grep -qix 'X-Image-Test: replacement'; do
     attempt=$((attempt + 1))
     [ "$attempt" -lt 30 ] || { echo >&2 "nginx did not load the replacement configuration"; exit 1; }
     sleep 1
 done
 
-compose rm -sf matomo >/dev/null
+compose stop web matomo >/dev/null
 write_compose "$image"
 printf 'invalid_nginx_directive on;\n' > "$temporary/nginx-conf/custom.conf"
-if compose run --rm --no-deps matomo > "$temporary/invalid.log" 2>&1; then
+if compose run --rm --no-deps web > "$temporary/invalid.log" 2>&1; then
     echo >&2 "Invalid nginx configuration should fail"
     exit 1
 fi

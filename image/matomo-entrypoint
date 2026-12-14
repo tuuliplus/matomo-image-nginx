@@ -2,31 +2,34 @@
 # Stop on errors or missing values rather than starting with an incomplete setup.
 set -eu
 
-# Preparing folders and changing their owner requires root; later starts can use another user.
-if [ "$(id -u)" = 0 ]; then
-    # Create missing folders without replacing settings or files saved by earlier containers.
-    for directory in config geoip tagmanager misc/user; do
-        mkdir -p "/var/lib/matomo/$directory"
-    done
-    # Keep Matomo's expected placeholder present in new and existing state volumes.
-    if [ ! -e /var/lib/matomo/misc/user/index.html ]; then
-        cp /usr/local/share/matomo/misc-user-index.html /var/lib/matomo/misc/user/index.html
-    fi
-    # Let Matomo update saved data without changing permissions on your mounted settings or plugins.
-    chown -R www-data:www-data /var/lib/matomo
-    # Link to common settings instead of copying them so edits in the mounted folder stay visible.
-    ln -sfn /etc/matomo/common.config.ini.php /var/lib/matomo/config/common.config.ini.php
-    # Let Matomo load the storage settings supplied by this image.
-    ln -sfn /usr/local/share/matomo/config.php /var/lib/matomo/config/config.php
-fi
-
-# Stop early if folder setup is missing instead of letting Matomo start with incomplete settings.
-if [ ! -d /var/lib/matomo/config ] || [ ! -L /var/lib/matomo/config/config.php ]; then
-    echo >&2 "Matomo state is not initialized. Start the container with the default user first."
+# The image runs as www-data, so saved data must belong to it. A new named volume copies
+# that ownership from the image; a host folder or older volume must be changed by hand.
+if [ ! -w /var/lib/matomo ]; then
+    echo >&2 "$(id -un) cannot write to /var/lib/matomo. Make the saved data belong to www-data (UID and GID 82), for example with: chown -R 82:82 <folder>"
     exit 1
 fi
 
-# Use Matomo's own reader to catch invalid settings before starting the web server.
+# Prepare saved data without replacing settings or files saved by earlier containers.
+for directory in config geoip tagmanager tracker misc/user; do
+    mkdir -p "/var/lib/matomo/$directory"
+done
+# Keep Matomo's expected placeholder present in new and existing state volumes.
+if [ ! -e /var/lib/matomo/misc/user/index.html ]; then
+    cp /usr/local/share/matomo/misc-user-index.html /var/lib/matomo/misc/user/index.html
+fi
+# Start new saved data with the release's tracker files. Matomo rewrites them when
+# plugins change, after updates and in its hourly scheduled task.
+for tracker in matomo.js piwik.js; do
+    if [ ! -e "/var/lib/matomo/tracker/$tracker" ]; then
+        cp "/usr/local/share/matomo/tracker/$tracker" "/var/lib/matomo/tracker/$tracker"
+    fi
+done
+# Link to common settings instead of copying them so edits in the mounted folder stay visible.
+ln -sfn /etc/matomo/common.config.ini.php /var/lib/matomo/config/common.config.ini.php
+# Let Matomo load the storage settings supplied by this image.
+ln -sfn /usr/local/share/matomo/config.php /var/lib/matomo/config/config.php
+
+# Use Matomo's own reader to catch invalid settings before starting PHP-FPM.
 if [ -e /etc/matomo/common.config.ini.php ]; then
     php -r '
         require "/var/www/html/vendor/autoload.php";
@@ -38,27 +41,15 @@ elif [ -L /etc/matomo/common.config.ini.php ]; then
     exit 1
 fi
 
-# Load operator PHP settings after the image's production and Matomo configuration.
-if [ -d /usr/local/etc/php/custom-conf ]; then
-    rm -f /usr/local/etc/php/conf.d/zz-matomo-custom-*.ini
-    for ini in /usr/local/etc/php/custom-conf/*.ini; do
-        [ -e "$ini" ] || [ -L "$ini" ] || continue
-        if [ ! -f "$ini" ] || [ -L "$ini" ]; then
-            echo >&2 "Custom PHP configuration must contain regular files, not directories or symlinks: $ini"
-            exit 1
-        fi
-        name="$(basename "$ini")"
-        php_output="$(php -n -c "$ini" -r 'exit(0);' 2>&1)" || {
-            echo >&2 "$php_output"
-            exit 1
-        }
-        if [ -n "$php_output" ]; then
-            echo >&2 "$php_output"
-            exit 1
-        fi
-        cp "$ini" "/usr/local/etc/php/conf.d/zz-matomo-custom-$name"
-    done
-    php -r 'echo "Custom PHP configuration loaded.\n";' >/dev/null
+# PHP reads custom settings itself (see PHP_INI_SCAN_DIR), but only warns about mistakes in
+# them. Stop instead, so a broken setting is noticed before Matomo runs without it.
+php_output="$(php -r 'exit(0);' 2>&1)" || {
+    echo >&2 "$php_output"
+    exit 1
+}
+if [ -n "$php_output" ]; then
+    echo >&2 "$php_output"
+    exit 1
 fi
 
 # Check custom plugins now so unsupported layouts produce a clear startup error.
@@ -78,6 +69,6 @@ for plugin in /opt/matomo/plugins/*; do
     fi
 done
 
-# Keep the official PHP startup behavior for both the web server and maintenance commands.
+# Keep the official PHP startup behavior for both PHP-FPM and maintenance commands.
 # Replace this script so container stop signals reach the command directly.
 exec docker-php-entrypoint "$@"

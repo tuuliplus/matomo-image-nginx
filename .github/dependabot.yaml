@@ -37,3 +37,18 @@ updates:
     # merging if a PHP update deserves a minor or breaking release.
     commit-message:
       prefix: build
+  # Propose updates to the official nginx image used by the Compose example and tests.
+  - package-ecosystem: docker-compose
+    # The Compose example is in the example folder.
+    directory: /example
+    schedule:
+      interval: weekly
+    # This repository publishes the Matomo image itself; its tag follows releases.
+    ignore:
+      - dependency-name: ghcr.io/tuuliplus/matomo-image-nginx
+    # The integration tests run the example, so CI tests the new nginx version with the
+    # published Matomo images. Use "build:", the type for dependency updates; the example is
+    # not part of the image, so the update still does not change the image version, which
+    # follows changes to the image's own files.
+    commit-message:
+      prefix: build

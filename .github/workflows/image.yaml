@@ -185,16 +185,21 @@ jobs:
         env:
           # Each architecture uses the same release selected by the version job.
           MATOMO_VERSION: ${{ matrix.version.version }}
+          # The image version combines with the Matomo version into the exact published tag.
+          IMAGE_VERSION: ${{ needs.version.outputs.image_version }}
           # Record the exact packaging commit used by this build in OCI metadata.
           REVISION: ${{ github.sha }}
         # Build once with refreshed base-image layers and retain the result for tests and push.
         run: |
           # Refresh the pinned PHP tag and install current Alpine packages for this new release.
           # --build-arg selects the resolved Matomo release instead of the local-build baseline.
-          # --label records the packaging commit for image-to-source traceability.
+          # The version label repeats the exact tag, such as matomo-6.0.0-image-0.1.0, so a
+          # pulled image still names its build after moving tags point to newer ones.
+          # The revision label records the packaging commit for image-to-source traceability.
           # -t supplies the local name consumed by the test and push steps; "." is the build context.
           docker build --pull \
             --build-arg "MATOMO_VERSION=$MATOMO_VERSION" \
+            --label "org.opencontainers.image.version=matomo-$MATOMO_VERSION-image-$IMAGE_VERSION" \
             --label "org.opencontainers.image.revision=$REVISION" \
             -t matomo-image-nginx:test .
       # Test-only changes exercise the published images instead of creating replacements.
