@@ -58,9 +58,12 @@ To run the example, install one of these:
 - Podman with [podman-compose](https://github.com/containers/podman-compose);
   see [Podman](#podman).
 
-The `web` service mounts files from the Matomo image with Compose `type: image`
-volumes, which need recent releases. This project is tested with Docker Engine
-29.10 with Compose 5.8, and with rootless Podman 6.2 with podman-compose 1.6.
+The `web` service mounts two folders from the Matomo image with Compose
+`type: image` volumes, which need recent releases. Docker Engine 29.0 or later
+is required: earlier releases refuse a second mount of the same image and stop
+`web` from starting with "mount already exists with name". This project is
+tested with Docker Engine 29.10 with Compose 5.8, and with rootless Podman 6.2
+with podman-compose 1.6.
 
 ## Quick Start
 
@@ -122,9 +125,9 @@ After completing the installer, check **Matomo → Diagnostic → System Check**
 for the archiver status. With the example schedule, the next run starts within
 five minutes; earlier runs may have failed before installation was complete.
 
-MariaDB and nginx use exact version tags (`11.4.14` and `1.30.9-alpine-slim`)
-rather than moving series tags. Update those versions deliberately; Dependabot
-proposes nginx updates for the example. Recreate `web` after changing its tag.
+MariaDB and nginx use exact version tags rather than moving series tags, so
+they change only when you update them. Dependabot proposes updates for both in
+the example. Recreate the changed service after updating its tag.
 
 ## Image Tags
 
