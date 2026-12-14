@@ -106,7 +106,7 @@ services:
   # Use this name as the database server address in Matomo's installer.
   database:
     # Pin the database version so upgrades happen when you choose.
-    image: mariadb:11.4.14
+    image: mariadb:13.1.2
     # Set up the database on first start instead of creating it by hand.
     environment:
       # Give Matomo its own database to keep its data separate.
