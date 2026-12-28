@@ -5,7 +5,7 @@
     "prepare": "husky"
   },
   "dependencies": {
-    "conventional-changelog-conventionalcommits": "10.4.1",
+    "conventional-changelog-conventionalcommits": "10.4.3",
     "conventional-commits-parser": "7.1.5"
   },
   "devDependencies": {
